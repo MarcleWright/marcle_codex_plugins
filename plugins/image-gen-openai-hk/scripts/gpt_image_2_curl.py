@@ -33,6 +33,13 @@ from typing import Iterable
 DEFAULT_API_BASE = "https://api.openai-hk.com"
 PLUGIN_NAME = "image-gen-openai-hk"
 ENV_KEYS = ("OPENAI_HK_IMAGE_KEY", "openai-hk_image_key")
+REPLICATE_TOKEN = "REPLICATE_API_TOKEN"
+REPLICATE_API = "https://api.replicate.com/v1"
+REPLICATE_MODEL = "google/nano-banana-2.1"
+REPLICATE_RATIOS = {
+    "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9",
+    "21:9", "4:1", "1:4", "8:1", "1:8",
+}
 DEFAULT_GPT_MODEL = "gpt-image-2.5"
 DEFAULT_GPT_SIZE = "1024x1024"
 DEFAULT_GPT_QUALITY = "medium"
@@ -82,6 +89,19 @@ def load_api_key() -> str:
         f"{plugin_root() / '.env'}, add it to {Path.home() / '.image-gen-openai-hk.env'}, "
         "or set OPENAI_HK_IMAGE_KEY."
     )
+
+
+def load_replicate_token() -> str:
+    for path in (plugin_root() / ".env", Path.home() / ".image-gen-openai-hk.env"):
+        if os.getenv(REPLICATE_TOKEN):
+            break
+        load_env_file(path)
+        if os.getenv(REPLICATE_TOKEN) == "":
+            os.environ.pop(REPLICATE_TOKEN)
+    token = os.getenv(REPLICATE_TOKEN)
+    if not token:
+        raise RuntimeError(f"Add {REPLICATE_TOKEN}=your_token to {plugin_root() / '.env'}.")
+    return token
 
 
 def default_output_dir() -> Path:
@@ -174,18 +194,19 @@ def save_b64_image(b64_text: str, output_dir: Path, model: str, index: int) -> P
     return out
 
 
-def download_url_image(url: str, output_dir: Path, model: str, index: int) -> Path:
+def download_url_image(url: str, output_dir: Path, model: str, index: int, provider: str = "openai-hk") -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y%m%d_%H%M%S")
     suffix = Path(urllib.parse.urlparse(url).path).suffix or ".png"
-    out = output_dir / f"openai-hk_{safe_name(model)}_{ts}_{index}{suffix}"
+    out = output_dir / f"{provider}_{safe_name(model)}_{ts}_{index}{suffix}"
+    headers = {"Accept": "image/*"} if provider == "replicate" else {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        "Referer": "https://api.openai-hk.com/",
+    }
     req = urllib.request.Request(
         url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-            "Referer": "https://api.openai-hk.com/",
-        },
+        headers=headers,
         method="GET",
     )
     with urllib.request.urlopen(req, timeout=240) as resp:
@@ -296,6 +317,10 @@ def size_from_ratio_k(ratio: str | None, k: str | None) -> str | None:
 
 
 def resolve_provider(args: argparse.Namespace) -> str:
+    if args.provider == "replicate" or (args.model or "").strip().lower() == REPLICATE_MODEL:
+        if args.nano_banana or args.provider not in {"auto", "replicate"}:
+            raise ValueError("Conflicting provider options for Replicate.")
+        return "replicate"
     if args.nano_banana:
         return "nano-banana"
     if args.provider != "auto":
@@ -407,6 +432,113 @@ def quote_for_curl(value: str) -> str:
     return shlex.quote(value)
 
 
+class NoReplicateRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def replicate_request(path: str, token: str, body: bytes | None = None, content_type: str = "application/json") -> dict:
+    request = urllib.request.Request(
+        REPLICATE_API + path,
+        data=body,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": content_type},
+    )
+    try:
+        with urllib.request.build_opener(NoReplicateRedirect()).open(request, timeout=30) as response:
+            value = json.load(response)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Replicate {request.get_method()} failed with HTTP {exc.code}.") from exc
+    if not isinstance(value, dict):
+        raise RuntimeError("Replicate returned an invalid response.")
+    return value
+
+
+def replicate_https_url(value: object) -> str:
+    if isinstance(value, str):
+        url = urllib.parse.urlsplit(value)
+        if url.scheme == "https" and url.hostname and not url.username and not url.password:
+            return value
+    raise RuntimeError("Replicate did not return a valid HTTPS image URL.")
+
+
+def replicate_prediction(input_data: dict, token: str) -> str:
+    endpoint = f"/models/{REPLICATE_MODEL}/predictions"
+    prediction = replicate_request(endpoint, token, json.dumps({"input": input_data}).encode("utf-8"))
+    task_id = prediction.get("id")
+    if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", task_id):
+        raise RuntimeError("Replicate did not return a valid prediction ID.")
+
+    deadline = time.monotonic() + 600
+    while True:
+        if prediction.get("id") != task_id:
+            raise RuntimeError(f"Replicate returned a different prediction ID while checking {task_id}.")
+        status = prediction.get("status")
+        if status == "succeeded":
+            output = prediction.get("output")
+            if isinstance(output, list) and len(output) == 1:
+                output = output[0]
+            return replicate_https_url(output)
+        if status in ("failed", "canceled"):
+            raise RuntimeError(f"Replicate prediction {task_id} {status}.")
+        if status not in ("starting", "processing"):
+            raise RuntimeError(f"Replicate returned an unknown status for prediction {task_id}.")
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Timed out waiting for Replicate prediction {task_id}.")
+        time.sleep(5)
+        prediction = replicate_request(f"/predictions/{task_id}", token)
+
+
+def run_replicate(args: argparse.Namespace, output_dir: Path, image_paths: list[Path]) -> int:
+    if args.model and args.model.strip().lower() != REPLICATE_MODEL:
+        raise ValueError(f"Replicate only supports {REPLICATE_MODEL} in this plugin.")
+    if args.quality or args.n != 1 or args.response_format != "url":
+        raise ValueError("Replicate produces one URL and does not accept --quality or --response-format b64_json.")
+    if args.api_base != DEFAULT_API_BASE:
+        raise ValueError("--api-base only applies to OpenAI-HK.")
+    if args.ratio and args.size:
+        raise ValueError("Use either --ratio or --size for the Replicate aspect ratio.")
+    ratio = normalize_ratio(args.ratio or args.size or "16:9")
+    resolution = normalize_k(args.k or "2K").upper()
+    if ratio not in REPLICATE_RATIOS or resolution not in {"1K", "2K", "4K"}:
+        raise ValueError("Replicate requires a supported aspect ratio and a 1K, 2K or 4K resolution.")
+    if len(image_paths) > 14 or any(
+        mimetypes.guess_type(path.name)[0] not in {"image/png", "image/jpeg", "image/webp"}
+        for path in image_paths
+    ):
+        raise ValueError("Replicate accepts up to 14 PNG, JPEG or WebP reference images.")
+
+    input_data = {"prompt": args.prompt, "aspect_ratio": ratio, "resolution": resolution}
+    if args.show_curl:
+        if image_paths:
+            print("# Upload reference files to /v1/files and use their urls.get values for image_input.")
+            input_data["image_input"] = [f"<uploaded-reference-{i}-url>" for i in range(1, len(image_paths) + 1)]
+        print(" `\n".join([
+            f'curl.exe -X POST "{REPLICATE_API}/models/{REPLICATE_MODEL}/predictions"',
+            '  -H "Authorization: Bearer ${env:REPLICATE_API_TOKEN}"',
+            '  -H "Content-Type: application/json"',
+            "  -d " + quote_for_curl(json.dumps({"input": input_data}, ensure_ascii=False)),
+        ]))
+        return 0
+
+    token = load_replicate_token()
+    if image_paths:
+        urls = []
+        for path in image_paths:
+            body, boundary = multipart_body({}, [("content", path)])
+            upload = replicate_request("/files", token, body, f"multipart/form-data; boundary={boundary}")
+            urls.append(replicate_https_url(upload.get("urls", {}).get("get")))
+        input_data["image_input"] = urls
+
+    url = replicate_prediction(input_data, token)
+    paths = [] if args.no_download_url else [str(download_url_image(url, output_dir, REPLICATE_MODEL, 1, "replicate"))]
+    print(json.dumps({
+        "success": True, "mode": "edit" if image_paths else "generation",
+        "provider": "replicate", "model": REPLICATE_MODEL,
+        "ratio": ratio, "resolution": resolution, "paths": paths, "urls": [url],
+    }, ensure_ascii=False))
+    return 0
+
+
 def redacted_curl(
     args: argparse.Namespace,
     provider: str,
@@ -445,9 +577,9 @@ def redacted_curl(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Generate/edit images using OpenAI-HK image APIs.")
+    parser = argparse.ArgumentParser(description="Generate/edit images using OpenAI-HK or Replicate.")
     parser.add_argument("prompt", help="Image prompt")
-    parser.add_argument("--provider", default="auto", choices=["auto", "gpt-image", "nano-banana"], help="Provider preset")
+    parser.add_argument("--provider", default="auto", choices=["auto", "gpt-image", "nano-banana", "replicate"], help="Provider preset")
     parser.add_argument("--nano-banana", action="store_true", help="Use the Gemini/nano-banana preset")
     parser.add_argument("--model", help="Model, e.g. gpt-image-2.5, nano-banana-2, nano-banana-2-2k, nano-banana-2-4k")
     parser.add_argument("--api-base", default=DEFAULT_API_BASE, help="API base URL")
@@ -458,7 +590,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--n", type=int, default=1, help="Number of images")
     parser.add_argument("--response-format", default="url", choices=["url", "b64_json"], help="API response format")
     parser.add_argument("--output", default=str(default_output_dir()), help="Output directory")
-    parser.add_argument("--image", action="append", default=[], help="Reference image path for /v1/images/edits. Repeatable.")
+    parser.add_argument("--image", action="append", default=[], help="Reference image path. Repeatable.")
     parser.add_argument("--no-download-url", action="store_true", help="Do not download returned image URLs; only print them.")
     parser.add_argument("--show-curl", action="store_true", help="Print a redacted curl command and exit without calling the API.")
     return parser
@@ -471,14 +603,17 @@ def main() -> int:
     try:
         output_dir = Path(args.output).expanduser()
         provider = resolve_provider(args)
+        image_paths = [Path(path).expanduser() for path in args.image]
+        for path in image_paths:
+            if not path.is_file():
+                raise RuntimeError(f"Reference image not found: {path}")
+
+        if provider == "replicate":
+            return run_replicate(args, output_dir, image_paths)
+
         resolved_model = resolve_model(args, provider)
         resolved_size = resolve_size(args, provider)
         resolved_quality = resolve_quality(args, provider)
-        image_paths = [Path(path).expanduser() for path in args.image]
-        for path in image_paths:
-            if not path.exists():
-                raise RuntimeError(f"Reference image not found: {path}")
-
         if args.show_curl:
             print(redacted_curl(args, provider, resolved_model, resolved_size, resolved_quality, image_paths))
             return 0

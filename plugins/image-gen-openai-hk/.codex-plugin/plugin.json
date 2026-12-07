@@ -1,7 +1,7 @@
 {
   "name": "image-gen-openai-hk",
   "version": "0.1.0+codex.20260622054602",
-  "description": "Generate and edit images with gpt-image-2.5 and Gemini/nano-banana through OpenAI-HK curl-compatible endpoints.",
+  "description": "Generate and edit images with OpenAI-HK GPT Image 2.5 and Gemini/nano-banana, or Replicate Nano Banana 2.1.",
   "author": {
     "name": "Freshman"
   },
@@ -12,13 +12,14 @@
     "nano-banana",
     "gemini",
     "openai-hk",
+    "replicate",
     "curl"
   ],
   "skills": "./skills/",
   "interface": {
     "displayName": "Image Gen OpenAI-HK",
-    "shortDescription": "Generate and edit images through OpenAI-HK gpt-image-2.5 and nano-banana.",
-    "longDescription": "A local Codex plugin for OpenAI-HK image generation. It provides a skill and script for text-to-image and image editing requests against gpt-image-2.5 by default, switches to Gemini/nano-banana when requested, saves generated images locally, and can print redacted curl examples.",
+    "shortDescription": "Generate and edit images through OpenAI-HK or Replicate Nano Banana 2.1.",
+    "longDescription": "A local Codex plugin for text-to-image and image editing. It uses OpenAI-HK GPT Image 2.5 by default and offers OpenAI-HK Gemini/nano-banana and Replicate Nano Banana 2.1 on request. It saves generated images locally and can print redacted curl examples.",
     "developerName": "Freshman",
     "category": "Productivity",
     "capabilities": [

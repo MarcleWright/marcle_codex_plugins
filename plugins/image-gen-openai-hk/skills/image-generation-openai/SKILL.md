@@ -1,6 +1,6 @@
 ---
 name: image-generation-openai
-description: "Use the local OpenAI-HK curl-compatible script for gpt-image-2.5 by default, with Gemini/nano-banana when requested."
+description: "Generate or edit images with OpenAI-HK GPT Image 2.5 by default, OpenAI-HK Gemini/nano-banana when requested, or Replicate Nano Banana 2.1 when explicitly requested."
 license: MIT
 metadata:
   tags: [image-generation, openai-hk, gpt-image-2.5, nano-banana, gemini, curl, creative]
@@ -15,6 +15,7 @@ Important default rule for this user:
 - If the user says "生图", "画图", "生成图片", "改图", "图生图", "做海报", "做视觉图", "生成概念图", or similar image generation/editing language, use this skill and the local script by default.
 - Default to `gpt-image-2.5`.
 - Use Gemini/nano-banana only when the user mentions "nano-banana", "nanobanana", "nano banana", or "gemini", or explicitly asks for a nano-banana model.
+- When the user requests "Banana 2.1 rep", "Nano Banana 2.1 · rep", or Replicate Nano Banana 2.1, pass `--provider replicate` explicitly. For other Nano Banana requests, use the OpenAI-HK preset unless the user specifies Replicate.
 - Do not use Codex's built-in/default image generation when the user asks for this OpenAI-HK / gpt-image-2.5 path.
 - Exception: if the user explicitly asks Codex to create SVG/vector/code-native art, follow that request instead.
 
@@ -71,6 +72,17 @@ openai-hk_image_key in <home>/.image-gen-openai-hk.env
 ```
 
 Never print the API key back to the user. If showing curl examples, use the script's `--show-curl` option or redact the key.
+
+## Nano Banana 2.1 · Replicate
+
+Set `REPLICATE_API_TOKEN` in the plugin root `.env` file, in `<home>/.image-gen-openai-hk.env`, or as an environment variable. Use the wrapper from the plugin root:
+
+```powershell
+python scripts/gpt_image_2_curl.py "A futuristic electric sedan concept" --provider replicate --ratio 21:9 --k 4K
+python scripts/gpt_image_2_curl.py "Place the car in a studio" --provider replicate --image C:/path/ref.png
+```
+
+The preset uses `google/nano-banana-2.1` with a default aspect ratio of `16:9` and resolution of `2K`. Pass `--ratio` and/or `--k` to override either value. Resolution tiers are `1K`, `2K`, and `4K`. Repeat `--image` for up to 14 PNG, JPEG, or WebP reference files. The wrapper uploads them to Replicate, waits for the prediction, and saves the single output in the usual output directory. Use `--show-curl` to preview the submission without uploading or starting a prediction.
 
 ## Text-to-image
 
@@ -259,7 +271,7 @@ After a successful generation, tell the user the saved image path and render it 
 
 ## Failure handling
 
-If the script reports that no API key is set, ask the user to add `openai-hk_image_key=your_key` to:
+If the script reports that no API key is set, ask the user to add `openai-hk_image_key=your_key` for OpenAI-HK or `REPLICATE_API_TOKEN=your_token` for Replicate to:
 
 ```text
 the installed plugin root .env file, or <home>/.image-gen-openai-hk.env
